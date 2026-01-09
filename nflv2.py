@@ -10,9 +10,9 @@ st.set_page_config(page_title="NFL Betting Board", layout="wide")
 st.title("🏈 NFL Live Betting Board")
 st.markdown("""
 **Instructions:**
-1. Use the **"Matchup Settings"** table to change QBs or update Vegas Lines for this week's games.
+1. Use the **"Matchup Settings"** table to change QBs or update Vegas Lines (Spread & Total).
 2. The **"Live Projections"** table will instantly update with your new Model Lines.
-3. Scroll down to **"Team Power Ratings"** to view and edit the ratings for ALL 32 teams.
+3. Scroll down to **"Team Power Ratings"** to view the underlying ratings.
 """)
 
 # --- SIDEBAR SETTINGS ---
@@ -46,10 +46,11 @@ try:
     # 1. LOAD & PREP
     schedule, stats = load_data([current_season-1, current_season])
     
-    # Filter Valid Games for Training
+    # Filter Valid Games for Training (Must have Result, Spread, AND Total)
     games = schedule[
         (schedule['game_type'].isin(['REG', 'POST'])) &
         (schedule['spread_line'].notnull()) &
+        (schedule['total_line'].notnull()) &
         (schedule['result'].notnull())
     ].copy()
     
@@ -85,10 +86,9 @@ try:
         last_qb_map[row['home_team']] = row['home_qb']
         last_qb_map[row['away_team']] = row['away_qb']
 
-    # --- REGRESSION MODELING ---
+    # --- REGRESSION MODELING PREP ---
+    games['weight'] = games.apply(lambda x: qb_decay ** ((current_season - x['season']) * 52 + (current_week - x['week'])), axis=1)
     
-    # STAGE 1: QBs
-    games['s1_weight'] = games.apply(lambda x: qb_decay ** ((current_season - x['season']) * 52 + (current_week - x['week'])), axis=1)
     h_team = pd.get_dummies(games['home_team'], dtype=int)
     a_team = pd.get_dummies(games['away_team'], dtype=int)
     h_qb = pd.get_dummies(games['home_qb'], dtype=int)
@@ -101,28 +101,26 @@ try:
     a_team = a_team.reindex(columns=all_teams, fill_value=0)
     h_qb = h_qb.reindex(columns=all_qbs, fill_value=0)
     a_qb = a_qb.reindex(columns=all_qbs, fill_value=0)
+
+    # -----------------------------------------------------------
+    # MODEL 1: SPREAD (ATS) - The Subtractive Model
+    # -----------------------------------------------------------
+    # We use your existing logic: Stage 1 (QBs) -> Stage 2 (Teams)
     
-    X = pd.concat([h_team.sub(a_team), h_qb.sub(a_qb)], axis=1)
-    X['HFA'] = 1
-    y = games['market_line']
+    # Stage 1: QBs
+    X_spread = pd.concat([h_team.sub(a_team), h_qb.sub(a_qb)], axis=1)
+    X_spread['HFA'] = 1
+    y_spread = games['market_line']
     
     clf_qbs = Ridge(alpha=1.5, fit_intercept=False)
-    clf_qbs.fit(X, y, sample_weight=games['s1_weight'])
+    clf_qbs.fit(X_spread, y_spread, sample_weight=games['weight'])
     
-    coefs = pd.Series(clf_qbs.coef_, index=X.columns)
+    coefs = pd.Series(clf_qbs.coef_, index=X_spread.columns)
     qb_ratings = coefs[list(all_qbs)]
     qb_ratings = qb_ratings - qb_ratings.mean()
+    qb_dict = qb_ratings.to_dict() # Spread QB Ratings
 
-    # Guardrails
-    qb_counts = games['home_qb'].value_counts().add(games['away_qb'].value_counts(), fill_value=0)
-    bad_qb_rating = qb_ratings.quantile(0.95) 
-    for qb in qb_ratings.index:
-        if qb_counts.get(qb, 0) < min_starts:
-            pass 
-    
-    qb_dict = qb_ratings.to_dict()
-
-    # STAGE 2: Teams
+    # Stage 2: Teams (Residuals)
     games_s2 = games[games['season'] == current_season].copy()
     def remove_qb_impact(row):
         h_val = qb_dict.get(row['home_qb'], 0) 
@@ -147,7 +145,27 @@ try:
     coefs_s2 = pd.Series(clf_teams.coef_, index=X_s2.columns)
     hfa_final = coefs_s2['HFA']
     team_ratings = coefs_s2.drop('HFA')
-    team_dict = team_ratings.to_dict()
+    team_dict = team_ratings.to_dict() # Spread Team Ratings
+
+    # -----------------------------------------------------------
+    # MODEL 2: TOTALS (O/U) - The Additive Model
+    # -----------------------------------------------------------
+    # This model sums the ratings (Home + Away) to predict Total Points.
+    # We run this simultaneously (Team + QB) to keep it robust.
+    
+    # Formula: Intercept (League Avg) + HomeTeam + AwayTeam + HomeQB + AwayQB
+    X_total = pd.concat([h_team.add(a_team), h_qb.add(a_qb)], axis=1)
+    y_total = games['total_line']
+    
+    # fit_intercept=True captures the League Average Total (~44 pts)
+    clf_total = Ridge(alpha=1.5, fit_intercept=True)
+    clf_total.fit(X_total, y_total, sample_weight=games['weight'])
+    
+    base_total_intercept = clf_total.intercept_
+    coefs_total = pd.Series(clf_total.coef_, index=X_total.columns)
+    
+    ou_qb_dict = coefs_total[list(all_qbs)].to_dict()
+    ou_team_dict = coefs_total[list(all_teams)].to_dict()
 
     # --- INTERACTIVE DASHBOARD LOGIC ---
 
@@ -163,14 +181,16 @@ try:
         home_qb_def = last_qb_map.get(home_tm, "(Generic Backup)")
         
         # Default Vegas
-        vegas_def = game['market_line'] if pd.notnull(game['market_line']) else 0.0
+        vegas_spread = game['market_line'] if pd.notnull(game['market_line']) else 0.0
+        vegas_total = game['total_line'] if pd.notnull(game['total_line']) else 45.0
         
         input_data.append({
             "Away Team": away_tm,
             "Away QB": away_qb_def,
             "Home Team": home_tm,
             "Home QB": home_qb_def,
-            "Vegas (Home)": vegas_def
+            "Vegas (Home)": vegas_spread,
+            "Vegas Total": vegas_total
         })
         
     input_df = pd.DataFrame(input_data)
@@ -181,27 +201,22 @@ try:
 
     # 2. RENDER INPUT TABLE (Data Editor)
     st.subheader("1. Matchup Settings")
-    st.caption("Double-click any QB to change them. Edit the Vegas Line to match your sportsbook.")
+    st.caption("Double-click any QB to change them. Edit the Vegas Lines (Spread & Total) to match your sportsbook.")
     
     edited_df = st.data_editor(
         input_df,
         column_config={
             "Away QB": st.column_config.SelectboxColumn(
-                "Away QB",
-                help="Select the Away Starter",
-                options=qb_options,
-                required=True,
+                "Away QB", options=qb_options, required=True
             ),
             "Home QB": st.column_config.SelectboxColumn(
-                "Home QB",
-                help="Select the Home Starter",
-                options=qb_options,
-                required=True,
+                "Home QB", options=qb_options, required=True
             ),
             "Vegas (Home)": st.column_config.NumberColumn(
-                "Vegas (Home Line)",
-                help="Enter -7.0 for Home Favored by 7",
-                format="%.1f"
+                "Vegas (Home)", help="-7.0 means Home Favored by 7", format="%.1f"
+            ),
+            "Vegas Total": st.column_config.NumberColumn(
+                "Vegas Total", help="The Over/Under Line", format="%.1f"
             )
         },
         disabled=["Away Team", "Home Team"],
@@ -218,36 +233,60 @@ try:
         a_qb = row['Away QB']
         h_qb = row['Home QB']
         vegas_line = row['Vegas (Home)']
+        vegas_total = row['Vegas Total']
         
+        # --- SPREAD CALC ---
         r_a_tm = team_dict.get(a_tm, 0)
         r_h_tm = team_dict.get(h_tm, 0)
-        r_a_qb = qb_dict.get(a_qb, 0) # Default to 0 if missing
+        r_a_qb = qb_dict.get(a_qb, 0)
         r_h_qb = qb_dict.get(h_qb, 0)
         
         model_line = (r_h_tm + r_h_qb + hfa_final) - (r_a_tm + r_a_qb)
         edge = model_line - vegas_line
         
+        # Key Number Logic
         is_key = False
         if (model_line - 3) * (vegas_line - 3) < 0: is_key = True
         if (model_line - 7) * (vegas_line - 7) < 0: is_key = True
         if (model_line + 3) * (vegas_line + 3) < 0: is_key = True
         if (model_line + 7) * (vegas_line + 7) < 0: is_key = True
-        
         req_edge = key_val_threshold if is_key else edge_threshold
         
         signal = "PASS"
-        if edge < -req_edge:
-            signal = f"BET {h_tm}"
-        elif edge > req_edge:
-            signal = f"BET {a_tm}"
-            
+        if edge < -req_edge: signal = f"BET {h_tm}"
+        elif edge > req_edge: signal = f"BET {a_tm}"
+
+        # --- TOTALS CALC ---
+        # Get O/U Ratings
+        t_a_tm = ou_team_dict.get(a_tm, 0)
+        t_h_tm = ou_team_dict.get(h_tm, 0)
+        t_a_qb = ou_qb_dict.get(a_qb, 0)
+        t_h_qb = ou_qb_dict.get(h_qb, 0)
+        
+        # Formula: Intercept + Home + Away
+        model_total = base_total_intercept + t_h_tm + t_a_tm + t_h_qb + t_a_qb
+        
+        # Edge Logic: (Model - Vegas)
+        # If Model (50) > Vegas (45) -> Edge +5 -> BET OVER
+        total_edge = model_total - vegas_total
+        
+        # Total Signal (Uses same edge threshold as Spread for simplicity)
+        total_signal = "PASS"
+        if total_edge > edge_threshold:
+            total_signal = "BET OVER"
+        elif total_edge < -edge_threshold:
+            total_signal = "BET UNDER"
+
         results_data.append({
             "Matchup": f"{a_tm} @ {h_tm}",
             "Model Line": round(model_line, 1),
             "Vegas Line": vegas_line,
             "Edge": round(edge, 1),
-            "Req. Edge": req_edge,
-            "SIGNAL": signal
+            "SIGNAL": signal,
+            "Model Total": round(model_total, 1),
+            "Vegas Total": vegas_total,
+            "Total Edge": round(total_edge, 1),
+            "TOTAL PICK": total_signal
         })
         
     results_df = pd.DataFrame(results_data)
@@ -255,55 +294,53 @@ try:
     # 4. RENDER RESULTS TABLE
     st.subheader("2. Live Projections")
     
-    def highlight_signal(s):
-        return ['background-color: #d4edda; color: #155724; font-weight: bold' if 'BET' in v else '' for v in s]
+    def highlight_picks(row):
+        styles = [''] * len(row)
+        # Highlight Spread Pick
+        if 'BET' in str(row['SIGNAL']):
+            styles[4] = 'background-color: #d4edda; color: #155724; font-weight: bold'
+        # Highlight Total Pick
+        if 'BET' in str(row['TOTAL PICK']):
+            styles[8] = 'background-color: #cce5ff; color: #004085; font-weight: bold'
+        return styles
 
     st.dataframe(
-        results_df.style.apply(highlight_signal, subset=['SIGNAL']),
+        results_df.style.apply(highlight_picks, axis=1),
         hide_index=True,
         use_container_width=True
     )
     
-    # 5. NEW: INTERACTIVE TEAM POWER RATINGS
+    # 5. POWER RATINGS (Spread Only - for clarity)
     st.divider()
-    st.subheader("3. Team Power Ratings")
-    st.caption("Change the Quarterback to see how the team's total Power Rating changes.")
-    st.info("Remember: In this model, **More Negative = Better Team**.")
+    st.subheader("3. Team Power Ratings (Spread)")
+    st.caption("These ratings determine the Spread. (Totals ratings are calculated separately in the background).")
 
     # A. Build the Base Table
     power_data = []
     for team in all_teams:
-        # Get default QB or use Generic
         default_qb = last_qb_map.get(team, "(Generic Backup)")
         power_data.append({
             "Team": team,
             "Quarterback": default_qb,
-            # We don't calc total yet, we let the user edit QB first
         })
     
     power_df_base = pd.DataFrame(power_data)
 
-    # B. Render Data Editor (Let user swap QBs)
+    # B. Render Data Editor
     edited_power_df = st.data_editor(
         power_df_base,
         column_config={
             "Quarterback": st.column_config.SelectboxColumn(
-                "Quarterback",
-                options=qb_options,
-                required=True,
-                width="medium"
+                "Quarterback", options=qb_options, required=True, width="medium"
             ),
-            "Team": st.column_config.TextColumn(
-                "Team",
-                disabled=True
-            )
+            "Team": st.column_config.TextColumn("Team", disabled=True)
         },
         hide_index=True,
         use_container_width=True,
         key="power_ratings_editor"
     )
 
-    # C. Calculate Ratings based on User Selection
+    # C. Calculate Ratings
     def get_total_rating(row):
         t_rate = team_dict.get(row['Team'], 0)
         q_rate = qb_dict.get(row['Quarterback'], 0)
@@ -312,13 +349,12 @@ try:
     edited_power_df['Team Rating'] = edited_power_df['Team'].map(team_dict)
     edited_power_df['QB Rating'] = edited_power_df['Quarterback'].map(qb_dict).fillna(0)
     edited_power_df['Total Power Rating'] = edited_power_df.apply(get_total_rating, axis=1)
-
-    # Sort by Total Rating (Best/Negative at top)
+    
+    # Sort
     final_power_display = edited_power_df.sort_values('Total Power Rating', ascending=True)
 
-    # D. Style and Display
+    # D. Style
     def get_rating_color(val):
-        # Green for Negative (Good), Red for Positive (Bad)
         color = '#d4edda' if val < 0 else '#f8d7da'
         text_color = '#155724' if val < 0 else '#721c24'
         return f'background-color: {color}; color: {text_color}'
@@ -337,7 +373,7 @@ try:
     with pd.ExcelWriter(buffer, engine='xlsxwriter') as writer:
         edited_df.to_excel(writer, sheet_name='Settings', index=False)
         results_df.to_excel(writer, sheet_name='Projections', index=False)
-        final_power_display.to_excel(writer, sheet_name='Power_Ratings', index=False)
+        final_power_display.to_excel(writer, sheet_name='Spread_Ratings', index=False)
         
     st.download_button(
         label="Download All Data to Excel",
